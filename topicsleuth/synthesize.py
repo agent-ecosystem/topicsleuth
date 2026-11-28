@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import difflib
 import json
 import logging
@@ -1184,6 +1185,11 @@ def synthesize_item(
         }
         try:
             second_response, second_parsed = decide(second_judge)
+            # A reply that parses can still break the contract (a link to
+            # an unshown topic, an unknown connection type). Check a copy
+            # now, without the floors, so that such a reply falls back to
+            # the first decision rather than failing the item below.
+            _validate_decision(copy.deepcopy(second_parsed), shown_ids, store, proposed_topics)
         except Exception as e:
             logger.warning("  second judge failed (%s: %s); the first decision stands", type(e).__name__, e)
             second_verdict = "failed"

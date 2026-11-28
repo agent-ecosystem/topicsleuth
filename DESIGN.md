@@ -120,8 +120,9 @@ all items. So the weak link is the signal: `judge.second_model` decides
 those items again from the same prompt and reviews every proposal, and
 the first judge's answer stands everywhere else. On the weak links of
 that store the stronger model opened a topic for one item in twelve and
-the cheaper one, asked again, for one in seventy. A failed second call
-leaves the first decision; the diagnostics carry the second judge's
+the cheaper one, asked again, for one in seventy. A second call that
+fails, or whose reply breaks the response contract, leaves the first
+decision; the diagnostics carry the second judge's
 tokens apart from the first's, since the two are priced differently.
 
 Judges also link where the rubric says skip: a point release that bears

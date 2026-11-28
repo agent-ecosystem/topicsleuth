@@ -580,6 +580,17 @@ def test_a_failed_second_judge_leaves_the_first_decision():
     assert d.diagnostics["second_judge"] == "failed" and "SECOND JUDGE" not in d.reasoning_trace
 
 
+def test_a_second_reply_that_parses_but_breaks_the_contract_leaves_the_first_decision():
+    st, emb, s = _store(), HashEmbedder(DIM), _settings()
+    unshown = {**LINK, "candidate_classifications": [], "links": [{**LINK["links"][0], "topic_id": "nowhere-near-any-topic"}]}
+    bad_type = {**LINK, "links": [{**LINK["links"][0], "connection_type": "vibes"}]}
+    for reply in (unshown, bad_type):
+        decisions = synthesize_items([_item()], [_Eval("u1", E_A)], st, s, ScriptedJudge([WEAK_LINK]), emb, second_judge=ScriptedJudge([reply]))
+        d = decisions[0]
+        assert d.decision == "link_existing" and d.topic_id == "a" and d.strength == 0.30, "the item is not failed"
+        assert d.diagnostics["second_judge"] == "failed" and d.diagnostics["second_input_tokens"], "the call was made and is still counted"
+
+
 def test_synthesize_items_passes_the_second_judge_through():
     st, emb, s = _store(), HashEmbedder(DIM), _settings()
     second = ScriptedJudge([LINK])
