@@ -44,8 +44,17 @@ synthesize:
   # A link decision may name several topics. The first link always stands;
   # a later one scoring below this floor is dropped. 0 keeps them all.
   secondary_link_floor: 0.0
+  # A link decision whose strongest link scores below this floor is
+  # recorded as a skip. 0 files every link.
+  link_floor: 0.0
 
 judge:
+  # model, effort: the judge every writer to the store and the CLI run.
+  # second_model, second_effort: a stronger judge that decides afresh any
+  # item the first judge linked with every strength at or below
+  # second_at_or_below, and reviews every proposal. Unset, one judge does
+  # everything.
+  second_at_or_below: 0.5
   # Output-token cap per call to the judge. A cap costs nothing until a
   # reply reaches it; a reply that does is cut off and the call fails with
   # JudgeTruncated, naming which cap to raise. The first pass classifies

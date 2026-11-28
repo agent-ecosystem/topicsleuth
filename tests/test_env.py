@@ -82,3 +82,20 @@ def test_the_store_settings_name_the_judge_and_the_environment_overrides_for_one
     monkeypatch.delenv("TOPICSLEUTH_JUDGE_MODEL")
     (tmp_path / "none.yaml").write_text("domain: x\n")
     assert judge_from_env(load_settings(tmp_path / "none.yaml")).model == "claude-opus-4-8", "nothing named: the library default"
+
+
+def test_the_store_settings_name_the_second_judge(monkeypatch, tmp_path):
+    pytest.importorskip("anthropic")
+    from topicsleuth.env import second_judge_from_env
+    from topicsleuth.settings import load_settings
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    for v in ("TOPICSLEUTH_JUDGE", "TOPICSLEUTH_SECOND_JUDGE_MODEL", "TOPICSLEUTH_SECOND_JUDGE_EFFORT"):
+        monkeypatch.delenv(v, raising=False)
+    assert second_judge_from_env(load_settings()) is None, "no model named: one judge does everything"
+    f = tmp_path / "store.yaml"
+    f.write_text("domain: a field\njudge:\n  model: claude-sonnet-5-5\n  second_model: claude-opus-5-5\n  second_effort: low\n")
+    s = load_settings(f)
+    j = second_judge_from_env(s)
+    assert (j.model, j.effort) == ("claude-opus-5-5", "low") and s.judge.second_at_or_below == 0.5
+    monkeypatch.setenv("TOPICSLEUTH_SECOND_JUDGE_EFFORT", "medium")
+    assert second_judge_from_env(s).effort == "medium", "the environment overrides one field at a time"

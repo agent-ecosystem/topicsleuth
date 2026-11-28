@@ -461,6 +461,8 @@ def cmd_tune(args):
         settings.synthesize.confirm_link_threshold = args.confirm_threshold
     if args.secondary_link_floor is not None:
         settings.synthesize.secondary_link_floor = args.secondary_link_floor
+    if args.link_floor is not None:
+        settings.synthesize.link_floor = args.link_floor
     if args.ignore_tags:
         settings.candidates.ignored_tags = [
             t.strip() for t in args.ignore_tags.split(",") if t.strip()
@@ -469,6 +471,14 @@ def cmd_tune(args):
         b.judge.model = args.model
     if args.effort:
         b.judge.effort = args.effort
+    second_judge = None if args.no_second_judge else b.second_judge
+    if args.second_model and not args.no_second_judge:
+        from topicsleuth.backends.anthropic import AnthropicJudge
+        second_judge = AnthropicJudge(model=args.second_model, effort=args.second_effort)
+    elif args.second_effort and second_judge is not None:
+        second_judge.effort = args.second_effort
+    if args.second_at_or_below is not None:
+        settings.judge.second_at_or_below = args.second_at_or_below
     sample_query = json.loads(args.sample_query) if args.sample_query else None
     if not args.replay and sample_query is None:
         raise SystemExit("tune synthesize needs --replay <report> or --sample-query '<json>'")
@@ -482,6 +492,7 @@ def cmd_tune(args):
         settings=settings,
         replay_from=Path(args.replay) if args.replay else None,
         label=args.label,
+        second_judge=second_judge,
     )
 
 
@@ -606,11 +617,21 @@ def main():
     tune_parser.add_argument("--model", type=str, default=None, help="Override the judge model for this run")
     tune_parser.add_argument("--effort", type=str, default=None, choices=["low", "medium", "high", "xhigh", "max"],
                              help="Override the judge's reasoning effort for this run (models that think bill it as output)")
+    tune_parser.add_argument("--second-model", type=str, default=None,
+                             help="Second judge for this run: decides weakly linked items afresh and reviews proposals "
+                                  "(default: settings judge.second_model)")
+    tune_parser.add_argument("--second-effort", type=str, default=None, choices=["low", "medium", "high", "xhigh", "max"],
+                             help="The second judge's reasoning effort for this run")
+    tune_parser.add_argument("--second-at-or-below", type=float, default=None,
+                             help="Ask the second judge about links at or below this strength (default: settings)")
+    tune_parser.add_argument("--no-second-judge", action="store_true", help="Run the first judge alone")
     tune_parser.add_argument("--limit", type=int, default=None, help="Override candidates.vector_limit for this run")
     tune_parser.add_argument("--no-tag-overlap", action="store_true", help="Disable the tag-overlap candidate channel (vector search only)")
     tune_parser.add_argument("--confirm-backend", choices=["judge", "decision"], default=None, help="Which reviewer checks propose_new decisions (default: settings.yaml)")
     tune_parser.add_argument("--confirm-threshold", type=float, default=None, help="decision backend: p(belongs) needed to demote a proposal")
     tune_parser.add_argument("--secondary-link-floor", type=float, default=None, help="Drop a second or later link scoring below this strength")
+    tune_parser.add_argument("--link-floor", type=float, default=None,
+                             help="Record a link decision whose strongest link scores below this as a skip")
     tune_parser.add_argument("--no-confirm", action="store_true", help="Disable the second-pass confirmation of propose_new decisions")
     tune_parser.add_argument("--ignore-tags", type=str, default=None, help="Comma-separated tags excluded from overlap matching")
     tune_parser.set_defaults(func=cmd_tune)

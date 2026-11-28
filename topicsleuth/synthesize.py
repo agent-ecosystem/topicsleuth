@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 from typing import Protocol
 import re
 from dataclasses import asdict, dataclass, field
 
-from topicsleuth.interfaces import DecisionModel, Embedder, Judge, Store
+from topicsleuth.interfaces import Completion, DecisionModel, Embedder, Judge, Store
 from topicsleuth.settings import Settings
 from topicsleuth.rubric import (
     CONFIRM_LINK_STRENGTH,
@@ -483,6 +484,58 @@ def _robust_json_parse(raw_text: str) -> dict:
     )
 
 
+# How close a topic id the judge wrote must be to one it was shown to be
+# read as that one: "auto-generating-mcp-servers" for
+# "auto-generated-mcp-servers" is 0.94.
+TOPIC_ID_REPAIR_CUTOFF = 0.9
+
+
+def _repair_topic_ids(parsed: dict, shown_ids: set[str], store: Store) -> dict:
+    """Read a topic id the judge misspelled as the shown id it meant. A
+    judge copying a slug sometimes changes a letter or an ending; the link
+    then names nothing and the item fails, run after run. An unshown id is
+    repaired only when exactly one shown id is that close and the id is not
+    another real topic of the store's (which the judge was not shown and
+    may not link to). Anything else is left for the checks that follow."""
+    repaired: dict[str, str | None] = {}
+
+    def resolve(topic_id: str) -> str:
+        if not topic_id or topic_id in shown_ids:
+            return topic_id
+        if topic_id not in repaired:
+            close = difflib.get_close_matches(topic_id, sorted(shown_ids), n=2, cutoff=TOPIC_ID_REPAIR_CUTOFF)
+            repaired[topic_id] = close[0] if len(close) == 1 and store.get_topic(topic_id) is None else None
+        return repaired[topic_id] or topic_id
+
+    classifications = parsed.get("candidate_classifications")
+    for c in classifications if isinstance(classifications, list) else []:
+        if isinstance(c, dict) and c.get("topic_id"):
+            c["topic_id"] = resolve(_sanitize_topic_id(str(c["topic_id"])))
+    for link in parsed.get("links") or []:
+        if isinstance(link, dict) and link.get("topic_id"):
+            link["topic_id"] = resolve(link["topic_id"])
+    fixed = {wrong: right for wrong, right in repaired.items() if right}
+    if fixed:
+        logger.info("Judge misspelled shown topic ids; read as: %s", fixed)
+        parsed["reasoning_trace"] = (
+            (parsed.get("reasoning_trace") or "")
+            + "\n\nTOPIC IDS REPAIRED: " + ", ".join(f"'{w}' read as '{r}'" for w, r in fixed.items())
+        )
+    return parsed
+
+
+def _goes_to_second_judge(parsed: dict, settings: Settings) -> bool:
+    """Whether a first decision goes to the second judge: a link the judge
+    made itself (not the gate's) whose every strength is at or below the
+    settings' ``judge.second_at_or_below``."""
+    if parsed.get("decision") != "link_existing" or parsed.get("gate_override"):
+        return False
+    strengths = [l.get("strength") for l in parsed.get("links") or []]
+    if not strengths or not all(isinstance(v, (int, float)) for v in strengths):
+        return False
+    return max(strengths) <= settings.judge.second_at_or_below
+
+
 def _drop_unshown_classifications(parsed: dict, shown_ids: set[str]) -> dict:
     """Keep only classifications of topics the judge was actually shown. A
     fabricated same_question entry would otherwise let the gate force a link
@@ -564,6 +617,23 @@ def _validate_decision(parsed: dict, shown_ids: set[str], store: Store, proposed
                 "\n\nSECONDARY LINKS DROPPED (below floor "
                 f"{floor}): " + ", ".join(f"{l['topic_id']} at {l['strength']}" for l in dropped)
             )
+        # A link the judge scored itself whose strongest strength is below
+        # the link floor is not filed: the judge found a nearest topic but
+        # answered the fit questions as if the item were not evidence for
+        # it. The decision becomes a skip and the trace keeps the link.
+        link_floor = settings.synthesize.link_floor if settings else 0.0
+        strongest = max(l["strength"] for l in kept)
+        if not fixed and strongest < link_floor:
+            parsed["floored_link"] = {"topic_id": kept[0]["topic_id"], "strength": strongest}
+            parsed["reasoning_trace"] = (parsed.get("reasoning_trace") or "") + (
+                f"\n\nLINK BELOW FLOOR ({link_floor}): "
+                + ", ".join(f"{l['topic_id']} at {l['strength']}" for l in kept) + "; recorded as a skip"
+            )
+            parsed["decision"] = "skip"
+            parsed["links"] = []
+            parsed["new_topic"] = None
+            parsed["strength"] = 0.0
+            return parsed
         parsed["links"] = kept
         parsed["strength"] = kept[0]["strength"]
         parsed["new_topic"] = None
@@ -994,12 +1064,20 @@ def synthesize_item(
     leave_one_out: bool = False,
     decision_model: DecisionModel | None = None,
     topics: list[dict] | None = None,
+    second_judge: Judge | None = None,
 ) -> SynthesisDecision:
     """Decide one item. ``topics`` is the store's live topic list, as
     ``list_topics(include_retired=False, fields=TOPIC_HEAD_FIELDS)`` returns
     it, for a caller that already holds it: ``synthesize_items`` lists once
     per batch, since nothing within a batch changes it but the proposals,
-    which travel separately. Without it the list is read here."""
+    which travel separately. Without it the list is read here.
+
+    ``second_judge`` is a stronger (and dearer) judge for the calls a
+    cheaper first judge gets wrong. When the first decision is a link whose
+    every strength is at or below ``settings.judge.second_at_or_below``,
+    the same prompt goes to the second judge and its decision stands; and
+    the second judge, when given, reviews every proposal. A second call
+    that fails leaves the first decision in place."""
     if topics is None:
         topics = store.list_topics(include_retired=False, fields=TOPIC_HEAD_FIELDS)
     all_topics = list(topics)
@@ -1078,13 +1156,51 @@ def synthesize_item(
             f"## Candidate Topics\n{candidates_text}"
         )
 
-    response = judge.complete(
-        system, user_content, max_tokens=settings.judge.first_pass_max_tokens,
-    ).require_complete("first-pass decision", "settings judge.first_pass_max_tokens")
-    parsed = _parse_decision(response.text)
     shown_ids = {c["topic_id"] for c in all_candidates if c.get("topic_id")}
-    parsed = _drop_unshown_classifications(parsed, shown_ids)
-    parsed = _enforce_link_gate(parsed, all_candidates)
+
+    def decide(with_judge: Judge) -> tuple[Completion, dict]:
+        completion = with_judge.complete(
+            system, user_content, max_tokens=settings.judge.first_pass_max_tokens,
+        ).require_complete("first-pass decision", "settings judge.first_pass_max_tokens")
+        decided = _parse_decision(completion.text)
+        decided = _repair_topic_ids(decided, shown_ids, store)
+        decided = _drop_unshown_classifications(decided, shown_ids)
+        return completion, _enforce_link_gate(decided, all_candidates)
+
+    response, parsed = decide(judge)
+
+    # A weak link is where a cheaper judge parks an item it should have
+    # opened a topic for, or skipped: the second judge decides those
+    # afresh, from the same prompt, and its answer replaces the first.
+    second_response = None
+    second_verdict: str | None = None
+    first_decision: dict | None = None
+    if second_judge is not None and _goes_to_second_judge(parsed, settings):
+        first_links = parsed.get("links") or []
+        first_decision = {
+            "decision": parsed.get("decision"),
+            "topic_id": first_links[0]["topic_id"] if first_links else None,
+            "strength": max(l["strength"] for l in first_links),
+        }
+        try:
+            second_response, second_parsed = decide(second_judge)
+        except Exception as e:
+            logger.warning("  second judge failed (%s: %s); the first decision stands", type(e).__name__, e)
+            second_verdict = "failed"
+        else:
+            second_verdict = "decided"
+            second_parsed["reasoning_trace"] = (
+                f"SECOND JUDGE ({getattr(second_judge, 'model', 'second judge')}): the first judge "
+                f"({getattr(judge, 'model', 'first judge')}) linked to {first_decision['topic_id']} at "
+                f"{first_decision['strength']}, at or below {settings.judge.second_at_or_below}; "
+                "this decision replaces it.\n\n" + (second_parsed.get("reasoning_trace") or "")
+            )
+            parsed = second_parsed
+            logger.info(
+                "  second judge: %s at %s -> %s", first_decision["topic_id"], first_decision["strength"],
+                parsed.get("decision"),
+            )
+    reviewer = second_judge if second_judge is not None else judge
 
     confirm_response = None
     if (
@@ -1100,7 +1216,7 @@ def synthesize_item(
         else:
             parsed, confirm_response = _confirm_proposal(
                 parsed, item_text, vector_candidates, all_candidates,
-                store, settings, judge, exclude_url,
+                store, settings, reviewer, exclude_url,
             )
 
     parsed = _validate_decision(parsed, shown_ids, store, proposed_topics, settings)
@@ -1108,6 +1224,7 @@ def synthesize_item(
     diagnostics = _build_diagnostics(
         parsed, vector_candidates, tag_candidates, candidates, proposed_topics,
         response, confirm_response,
+        second_response=second_response, second_verdict=second_verdict, first_decision=first_decision,
     )
 
     links = [Link(**link) for link in parsed.get("links") or []]
@@ -1133,6 +1250,10 @@ def _build_diagnostics(
     proposed_topics: list[dict],
     response,
     confirm_response=None,
+    *,
+    second_response=None,
+    second_verdict: str | None = None,
+    first_decision: dict | None = None,
 ) -> dict:
     """Collect retrieval and prompt facts about one synthesis call.
 
@@ -1198,10 +1319,21 @@ def _build_diagnostics(
         "classified": labels,
         "gate_override": bool(parsed.get("gate_override")),
         "dropped_links": [{"topic_id": l["topic_id"], "strength": l["strength"]} for l in parsed.get("dropped_links") or []],
+        "floored_link": parsed.get("floored_link"),
         "input_tokens": getattr(response, "input_tokens", None),
         "output_tokens": getattr(response, "output_tokens", None),
         "cache_read_input_tokens": getattr(response, "cache_read_input_tokens", None),
         "cache_creation_input_tokens": getattr(response, "cache_creation_input_tokens", None),
+        # The token counts above are the first judge's call, whichever
+        # decision stood; the second judge's are apart, since the two are
+        # different models at different prices. The reviewer's
+        # (``confirm_*``) are the second judge's when there is one.
+        "second_judge": second_verdict,
+        "first_decision": first_decision,
+        "second_input_tokens": getattr(second_response, "input_tokens", None),
+        "second_output_tokens": getattr(second_response, "output_tokens", None),
+        "second_cache_read_input_tokens": getattr(second_response, "cache_read_input_tokens", None),
+        "second_cache_creation_input_tokens": getattr(second_response, "cache_creation_input_tokens", None),
     }
 
 
@@ -1213,6 +1345,7 @@ def synthesize_items(
     judge: Judge,
     embedder: Embedder,
     decision_model: DecisionModel | None = None,
+    second_judge: Judge | None = None,
 ) -> list[SynthesisDecision]:
 
     # Build lookup from url to eval result
@@ -1267,7 +1400,7 @@ def synthesize_items(
                 topics = store.list_topics(include_retired=False, fields=TOPIC_HEAD_FIELDS)
             decision = synthesize_item(
                 item, eval_result, store, settings, judge, proposed_topics,
-                decision_model=decision_model, topics=topics,
+                decision_model=decision_model, topics=topics, second_judge=second_judge,
             )
         except Exception as e:
             # A failed item is still a decision, with decision="failed", so

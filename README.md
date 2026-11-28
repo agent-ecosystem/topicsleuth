@@ -325,7 +325,7 @@ editing the file.
 
 ### What you can change to tune library performance
 
-Five things move the judge, listed here in order from the largest
+Seven things move the judge, listed here in order from the largest
 effect to the smallest. All of them live in the settings file. The
 first three can be overridden for a single replay from the command line,
 so you can try a value before you keep it.
@@ -348,6 +348,29 @@ so you can try a value before you keep it.
   the rubric (its system prompt) across calls; the report shows cache
   reads apart from billed input so a run can be priced at the provider's
   cached rate.
+- **A second judge for the weak links.** `judge.second_model` and
+  `judge.second_effort` name a stronger judge beside a cheaper first one.
+  The first judge decides every document; a link whose every strength is
+  at or below `judge.second_at_or_below` (0.5 by default) is decided
+  again, from the same prompt, by the second judge, whose answer stands,
+  and the second judge reviews every proposal. This exists because a
+  cheaper model can match a stronger one's links and still stop opening
+  topics: it files the document that deserved a topic of its own under
+  the nearest one at the lowest strength, and declines its own rare
+  proposals on review. On the store this was measured on, those weak
+  links were about a fifth of the documents, so the stronger model is
+  paid for on a fifth of the calls. `--second-model`, `--second-effort`
+  and `--second-at-or-below` try it on one replay, `--no-second-judge`
+  runs the first judge alone, and the report counts what the second
+  judge was asked and what it decided.
+- **The link floor.** `synthesize.link_floor` records a link decision
+  whose strongest link is below it as a skip, keeping the link in the
+  trace. A judge asked to skip what bears on no tracked question tends to
+  file it under the nearest topic at the lowest strength instead. Read
+  the documents a floor would skip before setting one: 0.5 skips every
+  document whose three fit questions were all answered no. `--link-floor`
+  tries a value on one replay, and the report counts the links it turned
+  into skips.
 - **Which topics the judge sees.** `candidates.vector_limit` is how many
   nearest topics go in the prompt, `candidates.tag_overlap` adds every
   topic sharing a tag with the document, and `candidates.ignored_tags`
@@ -571,7 +594,13 @@ synthesize:
   confirm_backend: judge               # judge | decision
   confirm_link_threshold: 0.7          # decision backend: how sure it must be to fold a proposal in
   secondary_link_floor: 0.0            # drop a document's second or later link below this strength
+  link_floor: 0.0                      # a link decision whose strongest link is below this is recorded as a skip
 judge:
+  model: null                          # the judge every writer and the CLI run; null is the library default
+  effort: null                         # low | medium | high | xhigh | max; null is the model's default
+  second_model: null                   # a stronger judge for weak links and proposal reviews; null is none
+  second_effort: null
+  second_at_or_below: 0.5              # a link with every strength at or below this goes to the second judge
   first_pass_max_tokens: 8192          # output cap per judge call; a reply that hits one fails as JudgeTruncated,
                                        # one the model declines to give as JudgeRefused: both repeat, so park, do not retry
   confirm_max_tokens: 2048             # (the first pass grows with vector_limit; raise the cap it names)
