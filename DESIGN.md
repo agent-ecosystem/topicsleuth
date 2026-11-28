@@ -107,6 +107,39 @@ same topic.
 The strength rubric is three yes/no questions mapped to a score
 downstream, never a number the model emits.
 
+A store may name two judges. Replays of a cheaper model against a
+stronger one agreed on link, propose or skip at the stronger model's own
+noise floor on random samples, and in production the cheaper model then
+opened no topic in two weeks where the stronger one had opened one a day.
+A sample of thirty holds three proposals, so the replay could not see it,
+and the reviewer, running on the cheaper model too, declined eight of its
+nine proposals. The items that would have founded a topic were not lost
+at random: the cheaper judge linked them to the nearest topic at the two
+lowest strengths, and items linked only that weakly doubled to a fifth of
+all items. So the weak link is the signal: `judge.second_model` decides
+those items again from the same prompt and reviews every proposal, and
+the first judge's answer stands everywhere else. On the weak links of
+that store the stronger model opened a topic for one item in twelve and
+the cheaper one, asked again, for one in seventy. A second call that
+fails, or whose reply breaks the response contract, leaves the first
+decision; the diagnostics carry the second judge's
+tokens apart from the first's, since the two are priced differently.
+
+Judges also link where the rubric says skip: a point release that bears
+on no tracked question is filed under the nearest topic with all three
+fit questions answered no, by a strong judge as readily as a cheap one,
+and a counter-example in the rubric did not stop it. `synthesize.link_floor`
+turns a link decision whose strongest link is below it into a skip, with
+the link kept in the trace. It is off by default: on the store it was
+found on, one item in ten had only such a link, and not all of those are
+noise.
+
+A judge copying a topic id sometimes changes a letter (`-generating-` for
+`-generated-`), and a link to an id that was not shown fails the item on
+every retry. An unshown id is read as a shown one only when exactly one
+shown id is within a similarity of 0.9 and the id is not another topic of
+the store's.
+
 ## Writing safely
 
 Two feeders writing one store, and one feeder retrying after a failure,

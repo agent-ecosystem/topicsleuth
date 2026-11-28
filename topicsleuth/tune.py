@@ -131,10 +131,17 @@ def _summarize_diagnostics(decisions: list[dict]) -> dict[str, Any]:
             g["chosen_vector_rank"] for g in diags if g.get("chosen_vector_rank")
         )),
         "gate_overrides": sum(1 for g in diags if g.get("gate_override")),
+        "links_below_floor": sum(1 for g in diags if g.get("floored_link")),
         "confirmation": dict(Counter(
             g["confirmation"] for g in diags if g.get("confirmation")
         )),
         "mean_confirm_input_tokens": _mean([g.get("confirm_input_tokens") for g in diags]),
+        "second_judge": dict(Counter(g["second_judge"] for g in diags if g.get("second_judge"))),
+        "second_judge_outcomes": dict(Counter(
+            d["decision"] for d in decisions if (d.get("diagnostics") or {}).get("second_judge") == "decided"
+        )),
+        "mean_second_input_tokens": _mean([g.get("second_input_tokens") for g in diags]),
+        "mean_second_output_tokens": _mean([g.get("second_output_tokens") for g in diags]),
         "by_decision": {
             k: {
                 "n": v["n"],
@@ -229,6 +236,7 @@ def replay_synthesis(
     progress: bool = True,
     replay_from: Path | None = None,
     label: str | None = None,
+    second_judge: Judge | None = None,
 ) -> dict[str, Any]:
     """Replay synthesize against a sample of already-processed items.
 
@@ -255,6 +263,10 @@ def replay_synthesis(
             print(f"sample: {len(sample)} items (seed={seed}, query={sample_query})")
         print(
             f"model={getattr(judge, 'model', '?')} effort={getattr(judge, 'effort', None) or 'default'} "
+            + (f"second_judge={getattr(second_judge, 'model', '?')} "
+               f"effort={getattr(second_judge, 'effort', None) or 'default'} "
+               f"at_or_below={settings.judge.second_at_or_below} " if second_judge else "")
+            +
             f"vector_limit={settings.candidates.vector_limit} "
             f"tag_overlap={settings.candidates.tag_overlap} "
             f"ignored_tags={settings.candidates.ignored_tags} "
@@ -278,7 +290,7 @@ def replay_synthesis(
             decision = synthesize_item(
                 item, eval_result, store, settings, judge,
                 proposed_in_batch, leave_one_out=True,
-                decision_model=decision_model,
+                decision_model=decision_model, second_judge=second_judge,
             )
         except Exception as e:
             logger.exception("synthesize_item failed for %s", item.get("url"))
@@ -324,6 +336,8 @@ def replay_synthesis(
             "library_version": _library_version(),
             "model": getattr(judge, "model", None),
             "effort": getattr(judge, "effort", None),
+            "second_model": getattr(second_judge, "model", None) if second_judge else None,
+            "second_effort": getattr(second_judge, "effort", None) if second_judge else None,
             "embedding_model": getattr(embedder, "model", None),
             "decision_model": getattr(decision_model, "model", None) if decision_model else None,
             "domain": settings.domain,
@@ -340,6 +354,7 @@ def replay_synthesis(
                 "confirm_backend": settings.synthesize.confirm_backend,
                 "confirm_link_threshold": settings.synthesize.confirm_link_threshold,
                 "secondary_link_floor": settings.synthesize.secondary_link_floor,
+                "link_floor": settings.synthesize.link_floor,
             },
             "judge": asdict(settings.judge),
             "record": {

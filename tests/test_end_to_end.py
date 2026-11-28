@@ -524,3 +524,145 @@ def test_replay_harness_reproduces_a_prior_report(tmp_path):
     assert len(st.list_topics()) == 2, "a replay writes nothing to the store"
     with pytest.raises(ValueError, match="cannot sample"):
         replay_synthesis(st, judge, emb, settings=s, sample_query={}, progress=False)
+
+
+# --- The second judge: weak links decided afresh, proposals reviewed ---------
+
+WEAK_LINK = {
+    "candidate_classifications": [{"topic_id": "a", "label": "adjacent_question"}],
+    "decision": "link_existing",
+    "links": [{"topic_id": "a", "connection_type": "supports",
+               "fit_questions": {"q1_scope_expansion": False, "q2_representative_citation": False, "q3_distinguishing_evidence": False}}],
+    "reasoning_trace": "nearest home",
+}
+
+
+def test_a_weak_link_goes_to_the_second_judge_whose_proposal_it_then_reviews():
+    st, first, second, s = _store(), ScriptedJudge([WEAK_LINK], model="cheap"), ScriptedJudge([PROPOSE, CONFIRM], model="strong"), _settings()
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, first, [], second_judge=second)
+    assert d.decision == "propose_new" and d.new_topic["topic_id"] == "topic-c"
+    assert len(first.calls) == 1 and len(second.calls) == 2, "the second judge decides, then reviews its own proposal"
+    assert first.calls[0] == second.calls[0], "the second judge is asked with the first judge's prompt"
+    g = d.diagnostics
+    assert g["second_judge"] == "decided" and g["first_decision"] == {"decision": "link_existing", "topic_id": "a", "strength": 0.30}
+    assert g["input_tokens"] and g["second_input_tokens"] and g["confirm_input_tokens"] and g["confirmation"] == "confirmed_new"
+    assert d.reasoning_trace.startswith("SECOND JUDGE (strong): the first judge (cheap) linked to a at 0.3")
+
+
+def test_a_confident_link_is_not_asked_about_and_one_judge_alone_never_is():
+    st, s = _store(), _settings()
+    second = ScriptedJudge([])
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, ScriptedJudge([LINK]), [], second_judge=second)
+    assert d.strength == 0.80 and second.calls == [] and d.diagnostics["second_judge"] is None
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, ScriptedJudge([WEAK_LINK]), [])
+    assert d.decision == "link_existing" and d.strength == 0.30 and d.diagnostics["second_input_tokens"] is None
+
+
+def test_the_second_judge_threshold_is_a_setting():
+    st, second = _store(), ScriptedJudge([])
+    s = _settings(judge={"second_at_or_below": 0.2})
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, ScriptedJudge([WEAK_LINK]), [], second_judge=second)
+    assert d.strength == 0.30 and second.calls == []
+
+
+def test_the_second_judge_reviews_a_proposal_the_first_judge_made():
+    st, first, second, s = _store(), ScriptedJudge([PROPOSE]), ScriptedJudge([{"verdict": "skip", "closest_candidate": "a", "reasoning": "one-off"}]), _settings()
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, first, [], second_judge=second)
+    assert d.decision == "skip" and d.diagnostics["confirmation"] == "overridden_to_skip"
+    assert len(first.calls) == 1 and len(second.calls) == 1 and d.diagnostics["second_judge"] is None
+
+
+def test_a_failed_second_judge_leaves_the_first_decision():
+    st, s = _store(), _settings()
+    second = ScriptedJudge(["not json at all"])
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, ScriptedJudge([WEAK_LINK]), [], second_judge=second)
+    assert d.decision == "link_existing" and d.topic_id == "a" and d.strength == 0.30
+    assert d.diagnostics["second_judge"] == "failed" and "SECOND JUDGE" not in d.reasoning_trace
+
+
+def test_a_second_reply_that_parses_but_breaks_the_contract_leaves_the_first_decision():
+    st, emb, s = _store(), HashEmbedder(DIM), _settings()
+    unshown = {**LINK, "candidate_classifications": [], "links": [{**LINK["links"][0], "topic_id": "nowhere-near-any-topic"}]}
+    bad_type = {**LINK, "links": [{**LINK["links"][0], "connection_type": "vibes"}]}
+    for reply in (unshown, bad_type):
+        decisions = synthesize_items([_item()], [_Eval("u1", E_A)], st, s, ScriptedJudge([WEAK_LINK]), emb, second_judge=ScriptedJudge([reply]))
+        d = decisions[0]
+        assert d.decision == "link_existing" and d.topic_id == "a" and d.strength == 0.30, "the item is not failed"
+        assert d.diagnostics["second_judge"] == "failed" and d.diagnostics["second_input_tokens"], "the call was made and is still counted"
+
+
+def test_synthesize_items_passes_the_second_judge_through():
+    st, emb, s = _store(), HashEmbedder(DIM), _settings()
+    second = ScriptedJudge([LINK])
+    decisions = synthesize_items([_item()], [_Eval("u1", E_A)], st, s, ScriptedJudge([WEAK_LINK]), emb, second_judge=second)
+    assert decisions[0].strength == 0.80 and decisions[0].diagnostics["second_judge"] == "decided"
+
+
+# --- A misspelled topic id is read as the shown one it meant -----------------
+
+def _slug_store():
+    st = MemoryStore()
+    st.create_topic({"topic_id": "auto-generated-mcp-servers", "title": "Generated servers", "summary": "Tracks G.", "embedding": E_A})
+    st.create_topic({"topic_id": "b", "title": "Topic B", "summary": "Tracks B.", "embedding": E_B})
+    return st
+
+
+def _link_to(topic_id):
+    return {"candidate_classifications": [{"topic_id": topic_id, "label": "same_question"}], "decision": "link_existing",
+            "links": [{"topic_id": topic_id, "connection_type": "supports", "fit_questions": LINK["links"][0]["fit_questions"]}],
+            "reasoning_trace": "fits"}
+
+
+def test_a_misspelled_shown_id_is_repaired_in_links_and_classifications():
+    d = synthesize_item(_item(), _Eval("u1", E_A), _slug_store(), _settings(), ScriptedJudge([_link_to("auto-generating-mcp-servers")]), [])
+    assert d.decision == "link_existing" and d.topic_id == "auto-generated-mcp-servers"
+    assert d.diagnostics["classified"][0]["topic_id"] == "auto-generated-mcp-servers"
+    assert "TOPIC IDS REPAIRED: 'auto-generating-mcp-servers' read as 'auto-generated-mcp-servers'" in d.reasoning_trace
+
+
+def test_an_id_far_from_every_shown_one_still_fails():
+    with pytest.raises(Exception, match="not among the shown candidates"):
+        synthesize_item(_item(), _Eval("u1", E_A), _slug_store(), _settings(), ScriptedJudge([_link_to("generated-clients")]), [])
+
+
+def test_an_unshown_id_that_is_a_real_topic_is_not_read_as_its_neighbour():
+    st = _slug_store()
+    st.create_topic({"topic_id": "auto-generated-mcp-servers-2", "title": "Other", "summary": "Tracks O.", "embedding": E_B, "status": "retired"})
+    with pytest.raises(Exception, match="not among the shown candidates"):
+        synthesize_item(_item(), _Eval("u1", E_A), st, _settings(), ScriptedJudge([_link_to("auto-generated-mcp-servers-2")]), [])
+
+
+# --- The link floor: a lone weak link is recorded as a skip ------------------
+
+def test_a_link_below_the_link_floor_is_recorded_as_a_skip_and_kept_in_the_trace():
+    st, emb, s = _store(), HashEmbedder(DIM), _settings(synthesize={"link_floor": 0.5})
+    decisions = synthesize_items([_item()], [_Eval("u1", E_A)], st, s, ScriptedJudge([WEAK_LINK]), emb)
+    d = decisions[0]
+    assert d.decision == "skip" and d.links == [] and d.topic_id is None and d.strength == 0.0
+    assert d.diagnostics["floored_link"] == {"topic_id": "a", "strength": 0.30}
+    assert "LINK BELOW FLOOR (0.5): a at 0.3; recorded as a skip" in d.reasoning_trace
+    result = record([_item()], [_Eval("u1", E_A)], decisions, st, settings=s, embedder=emb)
+    assert result.observations_created == [] and st.get_observations_for_item("u1") == []
+
+
+def test_the_link_floor_is_off_by_default_and_leaves_stronger_links_alone():
+    st = _store()
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, _settings(), ScriptedJudge([WEAK_LINK]), [])
+    assert d.decision == "link_existing" and d.strength == 0.30 and d.diagnostics["floored_link"] is None
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, _settings(synthesize={"link_floor": 0.5}), ScriptedJudge([LINK]), [])
+    assert d.decision == "link_existing" and d.strength == 0.80
+
+
+def test_the_link_floor_applies_to_the_second_judges_decision():
+    st, s = _store(), _settings(synthesize={"link_floor": 0.5})
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, ScriptedJudge([WEAK_LINK]), [], second_judge=ScriptedJudge([LINK]))
+    assert d.decision == "link_existing" and d.strength == 0.80, "the second judge found a real home"
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, ScriptedJudge([WEAK_LINK]), [], second_judge=ScriptedJudge([WEAK_LINK]))
+    assert d.decision == "skip" and d.diagnostics["second_judge"] == "decided" and d.diagnostics["floored_link"]["strength"] == 0.30
+
+
+def test_a_link_the_reviewer_assigned_is_exempt_from_the_link_floor():
+    st, s = _store(), _settings(synthesize={"link_floor": 0.99})
+    review = {"verdict": "link_existing", "topic_id": "a", "closest_candidate": "a", "reasoning": "extends A"}
+    d = synthesize_item(_item(), _Eval("u1", E_A), st, s, ScriptedJudge([PROPOSE, review]), [])
+    assert d.decision == "link_existing" and d.topic_id == "a" and d.strength == CONFIRM_LINK_STRENGTH

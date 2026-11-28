@@ -78,6 +78,15 @@ class SynthesizeConfig:
     # floor is dropped before recording, noted in the trace. 0 keeps every
     # link the judge made.
     secondary_link_floor: float = 0.0
+    # A link decision the judge scored itself whose strongest link is
+    # below this floor is recorded as a skip, the link kept in the trace:
+    # judges file an item that bears on no tracked question (a point
+    # release, a passing mention) under the nearest topic at the lowest
+    # strength rather than skip it. 0.5 turns the lowest band, all three
+    # fit questions answered no, into a skip. It applies to the decision
+    # that stood, the second judge's when one was asked; a link the gate
+    # or the reviewer assigned is exempt. 0 files every link.
+    link_floor: float = 0.0
 
 
 @dataclass
@@ -92,6 +101,17 @@ class JudgeConfig:
         file the feeder and the CLI both read, rather than in a feeder's
         own settings where the CLI cannot see them. None means the
         library's default model and the model's default effort.
+    second_model, second_effort: a stronger judge for the
+        calls a cheaper ``model`` gets wrong. Named, it decides afresh any
+        item the first judge linked with every strength at or below
+        ``second_at_or_below``, and it reviews every proposal.
+        Measured on one store: a cheap first judge reproduces a strong
+        one's links but parks would-be new topics on weak links and
+        declines its own rare proposals; the weak links are a fifth of
+        the items. None means one judge does everything.
+    second_at_or_below: the strength at or below which a link is
+        weak enough to ask again. 0.5 is the two lowest bands of the fit
+        questions.
 
     The caps cost nothing until a reply reaches one, and a reply that does
     is cut off and refused (``JudgeTruncated``), so the defaults are
@@ -108,6 +128,9 @@ class JudgeConfig:
     """
     model: str | None = None
     effort: str | None = None
+    second_model: str | None = None
+    second_effort: str | None = None
+    second_at_or_below: float = 0.5
     first_pass_max_tokens: int = 8192
     confirm_max_tokens: int = 2048
     merge_max_tokens: int = 4096

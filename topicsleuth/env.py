@@ -9,6 +9,8 @@ for feeders that are happy with the defaults.
     TOPICSLEUTH_ITEMS_COLLECTION         default: items
     TOPICSLEUTH_SETTINGS    path to a settings YAML layered over the packaged defaults (read by the CLI)
     TOPICSLEUTH_JUDGE_MODEL      default claude-opus-4-8  (ANTHROPIC_API_KEY read by the SDK)
+    TOPICSLEUTH_JUDGE_EFFORT     default: the model's own
+    TOPICSLEUTH_SECOND_JUDGE_MODEL, _EFFORT   the second judge; default: the store settings', else none
     TOPICSLEUTH_EMBEDDING_MODEL  default voyage-4         (VOYAGE_API_KEY read by the SDK)
     TOPICSLEUTH_DECISION_MODEL   default jev-latest       (TYPESAFE_API_KEY; optional)
 
@@ -39,6 +41,7 @@ class Backends:
     embedder: Embedder
     judge: Judge
     decision_model: DecisionModel | None = None
+    second_judge: Judge | None = None
 
 
 def store_from_env(settings: Settings) -> Store:
@@ -91,6 +94,23 @@ def judge_from_env(settings: Settings | None = None) -> Judge:
     return AnthropicJudge(model=model, effort=effort)
 
 
+def second_judge_from_env(settings: Settings | None = None) -> Judge | None:
+    """The second judge for a CLI run (``synthesize_item``'s
+    ``second_judge``): the environment's model and effort when set, else
+    the store settings' ``judge.second_model`` and
+    ``judge.second_effort``. None when no model is named."""
+    configured = settings.judge if settings is not None else None
+    model = os.environ.get("TOPICSLEUTH_SECOND_JUDGE_MODEL") or (configured.second_model if configured else None)
+    if not model:
+        return None
+    if os.environ.get("TOPICSLEUTH_JUDGE") == "scripted":
+        from topicsleuth.backends.fake import shared
+        return shared("judge")
+    from topicsleuth.backends.anthropic import AnthropicJudge
+    effort = os.environ.get("TOPICSLEUTH_SECOND_JUDGE_EFFORT") or (configured.second_effort if configured else None) or None
+    return AnthropicJudge(model=model, effort=effort)
+
+
 def decision_model_from_env() -> DecisionModel | None:
     if os.environ.get("TOPICSLEUTH_DECISION") == "scripted":
         from topicsleuth.backends.fake import shared
@@ -108,4 +128,5 @@ def backends_from_env(settings: Settings, *, need_judge: bool = True, need_embed
         embedder=embedder_from_env(settings) if need_embedder else None,  # type: ignore[arg-type]
         judge=judge_from_env(settings) if need_judge else None,  # type: ignore[arg-type]
         decision_model=decision_model_from_env(),
+        second_judge=second_judge_from_env(settings) if need_judge else None,
     )
